@@ -10,6 +10,7 @@
 ╚══════════════════════════════════════════════════════════════════════════════╝
 """
 
+import json
 import os
 import logging
 import time
@@ -23,7 +24,30 @@ from dotenv import load_dotenv
 
 from pdf_processor import PDFProcessor, ContextualChunker, DocumentChunk
 from embeddings import EmbeddingPipeline, EmbeddingGenerator
-from retriever import HybridRetriever, SupabaseRetriever, RetrievalResult
+from retriever import HybridRetriever, SupabaseRetriever, LocalHybridRetriever, RetrievalResult
+
+DEFAULT_LOCAL_STORE = "local_store/chunks.json"
+DEFAULT_LOCAL_EMBEDDING_MODEL = "all-MiniLM-L6-v2"
+
+
+def load_local_store(path: str | Path) -> list[dict]:
+    """Load chunk dicts from the local JSON store (empty list if missing)."""
+    path = Path(path)
+    if not path.exists():
+        return []
+    with open(path) as f:
+        return json.load(f)
+
+
+def append_local_store(path: str | Path, chunks: list[dict]) -> int:
+    """Append chunk dicts to the local JSON store, creating it if needed."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing = load_local_store(path)
+    existing.extend(chunks)
+    with open(path, "w") as f:
+        json.dump(existing, f, ensure_ascii=False, indent=1)
+    return len(chunks)
 
 # Optional faithful RAG module
 try:
@@ -187,6 +211,65 @@ def setup_deepseek_lm(
     dspy.configure(lm=lm)
 
     logger.info(f"Configured DSPy with DeepSeek: {model}")
+    return lm
+
+
+def setup_openrouter_lm(
+    model: str = "deepseek/deepseek-chat-v3-0324",
+    provider: Optional[str] = None,
+    temperature: float = 0.7,
+    max_tokens: int = 4096,
+) -> dspy.LM:
+    """
+    Configure DSPy with OpenRouter API.
+
+    OpenRouter provides:
+    - Access to multiple model providers through one API
+    - Provider routing for optimal performance
+    - OpenAI-compatible API
+
+    Common models:
+    - deepseek/deepseek-chat-v3-0324: DeepSeek V3 (latest)
+    - deepseek/deepseek-r1: DeepSeek R1 reasoning model
+    - anthropic/claude-3.5-sonnet: Claude 3.5 Sonnet
+    - meta-llama/llama-3.1-70b-instruct: Llama 3.1 70B
+
+    Args:
+        model: OpenRouter model ID
+        provider: Optional inference provider pin (e.g. "DeepInfra", "Novita").
+                  Default None lets OpenRouter pick — pinning breaks when the
+                  provider stops serving the model.
+        temperature: Generation temperature (0-2)
+        max_tokens: Maximum tokens in response
+
+    Returns:
+        Configured DSPy language model
+    """
+    load_dotenv()
+
+    api_key = os.getenv("OPENROUTER_API_KEY")
+    if not api_key:
+        raise ValueError(
+            "OPENROUTER_API_KEY not found!\n"
+            "Get your API key at: https://openrouter.ai/keys\n"
+            "Then set it in your .env file."
+        )
+
+    # OpenRouter uses OpenAI-compatible API with provider routing
+    lm_kwargs = dict(
+        model=f"openrouter/{model}",
+        api_key=api_key,
+        api_base="https://openrouter.ai/api/v1",
+        temperature=temperature,
+        max_tokens=max_tokens,
+    )
+    if provider:
+        lm_kwargs["extra_body"] = {"provider": {"only": [provider]}}
+    lm = dspy.LM(**lm_kwargs)
+
+    dspy.configure(lm=lm)
+
+    logger.info(f"Configured DSPy with OpenRouter: {model} via {provider or 'auto-routing'}")
     return lm
 
 
@@ -385,6 +468,8 @@ class DocumentIngestionPipeline:
         chunk_method: str = "semantic",
         embedding_model: str = "text-embedding-3-large",
         embedding_dimensions: Optional[int] = 1536,  # Truncate for Supabase HNSW limit
+        backend: str = "supabase",  # "supabase" or "local"
+        local_store_path: str | Path = DEFAULT_LOCAL_STORE,
     ):
         """
         Initialize the ingestion pipeline.
@@ -408,12 +493,20 @@ class DocumentIngestionPipeline:
             self.contextualizer = ContextualChunker()
             self.summarizer = dspy.Predict(GenerateDocumentSummary)
 
-        self.embedding_pipeline = EmbeddingPipeline(
-            embedding_model=embedding_model,
-            embedding_dimensions=embedding_dimensions,
-        )
+        self.backend = backend
+        self.local_store_path = Path(local_store_path)
 
-        logger.info("DocumentIngestionPipeline initialized")
+        if backend == "local":
+            # Chunks go to a local JSON store; embeddings are computed at
+            # query time by LocalHybridRetriever. No Supabase needed.
+            self.embedding_pipeline = None
+        else:
+            self.embedding_pipeline = EmbeddingPipeline(
+                embedding_model=embedding_model,
+                embedding_dimensions=embedding_dimensions,
+            )
+
+        logger.info(f"DocumentIngestionPipeline initialized (backend={backend})")
     
     def _generate_summary(self, doc) -> str:
         """Generate a summary for contextual chunking."""
@@ -459,7 +552,21 @@ class DocumentIngestionPipeline:
             chunks = self.contextualizer.add_context(chunks, summary)
         
         # Step 4: Embed and store
-        count = self.embedding_pipeline.process_and_store(chunks)
+        if self.backend == "local":
+            count = append_local_store(
+                self.local_store_path,
+                [
+                    {
+                        "content": c.content,
+                        "source": c.source,
+                        "section": c.section,
+                        "metadata": c.metadata,
+                    }
+                    for c in chunks
+                ],
+            )
+        else:
+            count = self.embedding_pipeline.process_and_store(chunks)
         
         logger.info(f"Ingested {count} chunks from {source}")
         return count
@@ -527,12 +634,14 @@ class RAGSystem:
         embedding_model: str = "text-embedding-3-large",
         embedding_dimensions: Optional[int] = 1536,  # Truncate for Supabase HNSW limit
         faithful_mode: Optional[str] = None,  # None, "fast", or "full"
+        backend: str = "supabase",  # "supabase" or "local" (no Supabase needed)
+        local_store_path: str | Path = DEFAULT_LOCAL_STORE,
     ):
         """
         Initialize the complete RAG system.
 
         Args:
-            llm_provider: LLM provider ("deepseek", "groq", or "gemini")
+            llm_provider: LLM provider ("deepseek", "openrouter", "groq", or "gemini")
             llm_model: Specific model name (uses provider default if None)
             hybrid_retrieval: Use hybrid (BM25 + vector) or vector-only
             enable_ocr: Enable OCR for PDF processing
@@ -557,6 +666,19 @@ class RAGSystem:
         """
         load_dotenv()
 
+        if backend == "local":
+            # Local mode: free local embeddings, no Supabase, no FAQ writes.
+            if embedding_model.startswith("text-embedding-"):
+                logger.info(
+                    f"Local backend: switching embeddings from {embedding_model} "
+                    f"to {DEFAULT_LOCAL_EMBEDDING_MODEL}"
+                )
+                embedding_model = DEFAULT_LOCAL_EMBEDDING_MODEL
+                embedding_dimensions = None
+            save_questions_to_faq = False
+
+        self.backend = backend
+        self.local_store_path = Path(local_store_path)
         self.llm_provider = llm_provider
         self.embedding_model = embedding_model
         self.embedding_dimensions = embedding_dimensions
@@ -565,6 +687,9 @@ class RAGSystem:
         if llm_provider == "deepseek":
             model = llm_model or "deepseek-chat"
             self.lm = setup_deepseek_lm(model=model)
+        elif llm_provider == "openrouter":
+            model = llm_model or "deepseek/deepseek-chat-v3-0324"
+            self.lm = setup_openrouter_lm(model=model)
         elif llm_provider == "groq":
             model = llm_model or "moonshotai/kimi-k2-instruct"
             self.lm = setup_groq_lm(model=model)
@@ -575,10 +700,30 @@ class RAGSystem:
         self.llm_model = model
 
         # Setup retriever with embedding configuration
-        if hybrid_retrieval:
+        # Pass LLM provider to reranker so it uses the same backend
+        if backend == "local":
+            documents = load_local_store(self.local_store_path)
+            if documents:
+                self.retriever = LocalHybridRetriever(
+                    documents=documents,
+                    model_name=embedding_model,
+                )
+            else:
+                store = self.local_store_path
+
+                def _empty_local_retriever(query: str, k: int = 5):
+                    raise RuntimeError(
+                        f"Local store '{store}' is empty. Ingest documents first:\n"
+                        f"  uv run rag_pipeline.py ingest your.pdf --local"
+                    )
+
+                self.retriever = _empty_local_retriever
+        elif hybrid_retrieval:
             self.retriever = HybridRetriever(
                 model_name=embedding_model,
                 embedding_dimensions=embedding_dimensions,
+                llm_provider=llm_provider,
+                rerank_model=model if llm_provider == "openrouter" else None,
             )
         else:
             self.retriever = SupabaseRetriever(
@@ -612,12 +757,16 @@ class RAGSystem:
         else:
             self.rag = RAGModule(retriever=self.retriever, use_reasoning=True, k=k)
 
-        # Setup ingestion pipeline
-        self.ingestion = DocumentIngestionPipeline(
+        # Ingestion pipeline is created lazily (see `ingestion` property) so
+        # query-only deployments don't need Docling installed.
+        self._ingestion = None
+        self._ingestion_kwargs = dict(
             enable_ocr=enable_ocr,
             enable_contextual=enable_contextual,
             embedding_model=embedding_model,
             embedding_dimensions=embedding_dimensions,
+            backend=backend,
+            local_store_path=local_store_path,
         )
         self.save_questions_to_faq = save_questions_to_faq
         self.faq_source = faq_source
@@ -642,7 +791,14 @@ class RAGSystem:
                 logger.info(f"MLflow tracking enabled: {self._mlflow_tracker.get_experiment_url()}")
 
         logger.info(f"RAGSystem initialized with {llm_provider}/{model}, embeddings: {embedding_model}")
-    
+
+    @property
+    def ingestion(self) -> DocumentIngestionPipeline:
+        """Lazily construct the ingestion pipeline on first use."""
+        if self._ingestion is None:
+            self._ingestion = DocumentIngestionPipeline(**self._ingestion_kwargs)
+        return self._ingestion
+
     def _store_faq_interaction(self, response: RAGResponse):
         """Persist the latest Q&A pair as a FAQ-style chunk for future retrieval."""
         if not self.save_questions_to_faq:
@@ -766,13 +922,43 @@ class RAGSystem:
 # CLI Interface
 # ═══════════════════════════════════════════════════════════════════════════════
 
+LLM_CHOICES = {
+    "1": ("deepseek", "deepseek-chat", "DeepSeek Chat (direct API)"),
+    "2": ("openrouter", "deepseek/deepseek-chat-v3-0324", "DeepSeek V3 via OpenRouter"),
+    "3": ("groq", "moonshotai/kimi-k2-instruct", "Kimi K2 via Groq"),
+    "4": ("gemini", "gemini-2.5-flash", "Gemini 2.5 Flash"),
+}
+
+
+def prompt_llm_choice() -> tuple[str, str]:
+    """Prompt user to choose LLM provider interactively."""
+    print("\n" + "=" * 50)
+    print("Select LLM Provider:")
+    print("=" * 50)
+    for key, (provider, model, desc) in LLM_CHOICES.items():
+        print(f"  {key}. {desc}")
+    print("=" * 50)
+
+    while True:
+        try:
+            choice = input("Enter choice [1-4, default=1]: ").strip() or "1"
+            if choice in LLM_CHOICES:
+                provider, model, desc = LLM_CHOICES[choice]
+                print(f"Using: {desc}\n")
+                return provider, model
+            print("Invalid choice. Please enter 1-4.")
+        except (EOFError, KeyboardInterrupt):
+            print("\nUsing default: DeepSeek Chat")
+            return "deepseek", "deepseek-chat"
+
+
 def main():
     """CLI for the RAG pipeline."""
     import argparse
-    
+
     parser = argparse.ArgumentParser(description="RAG Pipeline CLI")
     subparsers = parser.add_subparsers(dest="command", help="Command to run")
-    
+
     # Ingest command
     ingest_parser = subparsers.add_parser("ingest", help="Ingest documents")
     ingest_parser.add_argument("sources", nargs="+", help="PDF files or URLs to ingest")
@@ -781,6 +967,11 @@ def main():
                                help="Disable contextual chunking")
     ingest_parser.add_argument("--mlflow", action="store_true",
                                help="Enable MLflow tracking")
+    ingest_parser.add_argument("--provider", "-p",
+                               choices=["deepseek", "openrouter", "groq", "gemini"],
+                               help="LLM provider (skips interactive prompt)")
+    ingest_parser.add_argument("--local", action="store_true",
+                               help="Use local JSON store + local embeddings (no Supabase)")
 
     # Query command
     query_parser = subparsers.add_parser("query", help="Query the RAG system")
@@ -793,6 +984,11 @@ def main():
                               help="Enable MLflow tracking")
     query_parser.add_argument("--faithful", choices=["fast", "full", "confident", "confident-lite"],
                               help="Enable claim verification (fast=batch, full=individual, confident=with abstention)")
+    query_parser.add_argument("--provider", "-p",
+                              choices=["deepseek", "openrouter", "groq", "gemini"],
+                              help="LLM provider (skips interactive prompt)")
+    query_parser.add_argument("--local", action="store_true",
+                              help="Use local JSON store + local embeddings (no Supabase)")
 
     # Interactive command
     interactive_parser = subparsers.add_parser("interactive", help="Start interactive mode")
@@ -802,12 +998,27 @@ def main():
                                     help="Enable MLflow tracking")
     interactive_parser.add_argument("--faithful", choices=["fast", "full", "confident", "confident-lite"],
                                     help="Enable claim verification (fast=batch, full=individual, confident=with abstention)")
+    interactive_parser.add_argument("--provider", "-p",
+                                    choices=["deepseek", "openrouter", "groq", "gemini"],
+                                    help="LLM provider (skips interactive prompt)")
+    interactive_parser.add_argument("--local", action="store_true",
+                                    help="Use local JSON store + local embeddings (no Supabase)")
     
     # Parse args
     args = parser.parse_args()
     
     if args.command == "ingest":
+        # Get LLM provider
+        if args.provider:
+            provider = args.provider
+            model = None  # Use default for provider
+        else:
+            provider, model = prompt_llm_choice()
+
         rag = RAGSystem(
+            llm_provider=provider,
+            llm_model=model if not args.provider else None,
+            backend="local" if args.local else "supabase",
             enable_ocr=not args.no_ocr,
             enable_contextual=not args.no_contextual,
             enable_mlflow=args.mlflow,
@@ -817,7 +1028,17 @@ def main():
         print(f"\n✅ Ingested {total} chunks from {len(args.sources)} documents")
 
     elif args.command == "query":
+        # Get LLM provider
+        if args.provider:
+            provider = args.provider
+            model = None  # Use default for provider
+        else:
+            provider, model = prompt_llm_choice()
+
         rag = RAGSystem(
+            llm_provider=provider,
+            llm_model=model if not args.provider else None,
+            backend="local" if args.local else "supabase",
             k=args.count,
             save_questions_to_faq=not args.no_save_faq,
             enable_mlflow=args.mlflow,
@@ -844,7 +1065,17 @@ def main():
                     print(f"   - {v.claim[:80]}...")
 
     elif args.command == "interactive":
+        # Get LLM provider
+        if args.provider:
+            provider = args.provider
+            model = None  # Use default for provider
+        else:
+            provider, model = prompt_llm_choice()
+
         rag = RAGSystem(
+            llm_provider=provider,
+            llm_model=model if not args.provider else None,
+            backend="local" if args.local else "supabase",
             save_questions_to_faq=not args.no_save_faq,
             enable_mlflow=args.mlflow,
             faithful_mode=getattr(args, 'faithful', None),

@@ -19,6 +19,8 @@ Documents → Semantic Chunks → Vector Embeddings → Hybrid Retrieval → Rer
 
 *Tested on 6 medical AI papers: CheXNet, ClinicalBERT, AdvProp, medical imaging, skin cancer classification, COVID forecasting.*
 
+*Provenance: 15-question run of `medical_test_set.json` in confident-lite mode, scored by RAGAS with a GPT-4o-mini judge. Raw scores and per-sample details: [`eval_results/eval_results.json`](eval_results/eval_results.json) / [`eval_results/eval_results.md`](eval_results/eval_results.md). Reproduce with `uv run evaluation.py full -f medical_test_set.json --faithful confident-lite`.*
+
 ---
 
 ## Architecture
@@ -92,7 +94,7 @@ Documents → Semantic Chunks → Vector Embeddings → Hybrid Retrieval → Rer
 | **Vector Store** | Supabase pgvector | Free tier, SQL queries, HNSW |
 | **Keyword Search** | BM25 (rank-bm25) | Exact term matching |
 | **Reranking** | DeepSeek LLM | No rate limits, cheap |
-| **Generation** | DeepSeek chat | No rate limits, good quality |
+| **Generation** | DeepSeek / OpenRouter | Direct API or auto-routed |
 | **Framework** | DSPy | Structured LLM modules |
 | **Evaluation** | RAGAS + GPT-4o-mini | Industry standard, external judge |
 
@@ -473,19 +475,50 @@ For a $2B healthcare company, what would they add?
 
 ## Quick Commands
 
+Commands prompt for LLM provider interactively, or use `-p` to skip:
+
 ```bash
-# Ingest documents
+# Ingest documents (prompts for LLM choice)
 uv run rag_pipeline.py ingest sample_pdfs/*.pdf
 
-# Query (with confidence gating)
-uv run rag_pipeline.py query "What is CheXNet?" --faithful confident-lite
+# Query with specific provider
+uv run rag_pipeline.py query "What is CheXNet?" --faithful confident-lite -p deepseek
+uv run rag_pipeline.py query "What is CheXNet?" --faithful confident-lite -p openrouter
 
-# Evaluate
+# Evaluate (prompts for LLM choice)
 uv run evaluation.py full -f medical_test_set.json --faithful confident-lite
 
 # Interactive mode
 uv run rag_pipeline.py interactive
 ```
+
+**LLM Provider Options:**
+- `deepseek` - DeepSeek Chat (direct API)
+- `openrouter` - DeepSeek V3 via OpenRouter (auto provider routing)
+- `groq` - Kimi K2 via Groq
+- `gemini` - Gemini 2.5 Flash
+
+## Local Mode (no Supabase)
+
+Run the full pipeline without a Supabase project. Chunks are stored in
+`local_store/chunks.json`, embeddings use local sentence-transformers
+(all-MiniLM-L6-v2, free), and retrieval is hybrid BM25 + vector + RRF in
+memory. Only an LLM API key is needed for generation.
+
+```bash
+# Ingest into the local store
+uv run rag_pipeline.py ingest sample_pdfs/chest_xray_diagnosis.pdf --local --no-ocr -p deepseek
+
+# Query the local store (works with --faithful modes too)
+uv run rag_pipeline.py query "What is CheXNet?" -k 3 --local -p openrouter
+uv run rag_pipeline.py query "What dataset was CheXNet trained on?" --local --faithful confident-lite -p openrouter
+```
+
+Notes:
+- FAQ persistence is disabled in local mode (no vector store writes).
+- Document embeddings are computed at query time, so local mode suits
+  small corpora (demos, tests, offline development).
+- The unit tests (`uv run pytest tests/`) run fully offline with mocks.
 
 ---
 

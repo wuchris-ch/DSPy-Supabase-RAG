@@ -24,3 +24,6 @@ mlruns/
 CLAUDE.md
 todo.md
 eval_results/
+
+# Local (no-Supabase) document store
+local_store/
