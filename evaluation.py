@@ -1111,9 +1111,9 @@ def main():
     quick_parser.add_argument("--file", "-f", help="JSON file with questions")
     quick_parser.add_argument("--delay", "-d", type=float, default=0,
                               help="Delay between queries in seconds (default: 0)")
-    quick_parser.add_argument("--provider", "-p", default="deepseek",
-                              choices=["deepseek", "groq", "gemini"],
-                              help="LLM provider (default: deepseek)")
+    quick_parser.add_argument("--provider", "-p",
+                              choices=["deepseek", "openrouter", "groq", "gemini"],
+                              help="LLM provider (prompts interactively if not specified)")
     quick_parser.add_argument("--model", "-m",
                               help="LLM model name (e.g., deepseek-chat, deepseek-reasoner)")
     quick_parser.add_argument("--mlflow", action="store_true",
@@ -1135,9 +1135,9 @@ def main():
                              help="Output file for results (default: eval_results/results.json)")
     full_parser.add_argument("--delay", "-d", type=float, default=0,
                              help="Delay between queries in seconds (default: 0)")
-    full_parser.add_argument("--provider", "-p", default="deepseek",
-                             choices=["deepseek", "groq", "gemini"],
-                             help="LLM provider (default: deepseek)")
+    full_parser.add_argument("--provider", "-p",
+                             choices=["deepseek", "openrouter", "groq", "gemini"],
+                             help="LLM provider (prompts interactively if not specified)")
     full_parser.add_argument("--model", "-m",
                              help="LLM model name (e.g., deepseek-chat, deepseek-reasoner)")
     full_parser.add_argument("--mlflow", action="store_true",
@@ -1157,7 +1157,7 @@ def main():
     args = parser.parse_args()
     
     if args.command == "quick":
-        from rag_pipeline import RAGSystem
+        from rag_pipeline import RAGSystem, prompt_llm_choice
 
         questions = args.questions or [
             "What is the main topic of the documents?",
@@ -1169,8 +1169,14 @@ def main():
                 questions = json.load(f)
 
         faithful_mode = getattr(args, 'faithful', None)
-        provider = getattr(args, 'provider', 'deepseek')
-        model = getattr(args, 'model', None)
+
+        # Get LLM provider (interactive or from args)
+        if args.provider:
+            provider = args.provider
+            model = getattr(args, 'model', None)
+        else:
+            provider, model = prompt_llm_choice()
+
         rag = RAGSystem(
             save_questions_to_faq=False,
             faithful_mode=faithful_mode,
@@ -1197,14 +1203,20 @@ def main():
         print(result)
 
     elif args.command == "full":
-        from rag_pipeline import RAGSystem
+        from rag_pipeline import RAGSystem, prompt_llm_choice
 
         with open(args.file) as f:
             test_set = json.load(f)
 
         faithful_mode = getattr(args, 'faithful', None)
-        provider = getattr(args, 'provider', 'deepseek')
-        model = getattr(args, 'model', None)
+
+        # Get LLM provider (interactive or from args)
+        if args.provider:
+            provider = args.provider
+            model = getattr(args, 'model', None)
+        else:
+            provider, model = prompt_llm_choice()
+
         rag = RAGSystem(
             save_questions_to_faq=False,
             k=5,

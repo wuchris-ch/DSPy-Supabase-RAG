@@ -14,17 +14,26 @@ import streamlit as st
 # Secrets & Config
 # ─────────────────────────────────────────────────────────────────────────────
 def load_secrets():
-    """Load API keys from Streamlit secrets or .env file."""
+    """Load API keys from Streamlit secrets or .env file (all optional)."""
+    keys = ["SUPABASE_URL", "SUPABASE_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY",
+            "OPENROUTER_API_KEY", "RAG_BACKEND"]
     try:
-        os.environ["SUPABASE_URL"] = st.secrets["SUPABASE_URL"]
-        os.environ["SUPABASE_KEY"] = st.secrets["SUPABASE_KEY"]
-        os.environ["OPENAI_API_KEY"] = st.secrets["OPENAI_API_KEY"]
-        os.environ["DEEPSEEK_API_KEY"] = st.secrets["DEEPSEEK_API_KEY"]
-    except (KeyError, FileNotFoundError):
-        from dotenv import load_dotenv
-        load_dotenv()
+        for key in keys:
+            if key in st.secrets:
+                os.environ[key] = st.secrets[key]
+    except FileNotFoundError:
+        pass
+    from dotenv import load_dotenv
+    load_dotenv()
 
 load_secrets()
+
+# Backend: explicit RAG_BACKEND wins; otherwise use Supabase when configured,
+# falling back to the bundled local store (local_store/chunks.json).
+RAG_BACKEND = os.environ.get(
+    "RAG_BACKEND",
+    "supabase" if os.environ.get("SUPABASE_URL") else "local",
+)
 
 from rag_pipeline import RAGSystem
 
@@ -619,7 +628,7 @@ code {
 @st.cache_resource
 def get_rag_system():
     """Initialize and cache the RAG system."""
-    return RAGSystem(faithful_mode="confident-lite", k=5)
+    return RAGSystem(faithful_mode="confident-lite", k=5, backend=RAG_BACKEND)
 
 def normalize_question(question: str) -> str:
     """Normalize question for cache lookup."""

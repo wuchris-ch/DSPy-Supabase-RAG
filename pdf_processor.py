@@ -15,9 +15,8 @@ from pathlib import Path
 from typing import Optional, Generator
 from dataclasses import dataclass, field
 
-from docling.document_converter import DocumentConverter, PdfFormatOption
-from docling.datamodel.base_models import InputFormat
-from docling.datamodel.pipeline_options import PdfPipelineOptions
+# Docling is imported lazily in PDFProcessor._create_converter so that
+# query-only deployments (e.g. the Streamlit Space) don't need it installed.
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -99,9 +98,12 @@ class PDFProcessor:
         
         logger.info(f"PDFProcessor initialized (OCR: {enable_ocr}, Engine: {ocr_engine})")
     
-    def _create_converter(self) -> DocumentConverter:
+    def _create_converter(self):
         """Create the Docling document converter with configured options."""
-        
+        from docling.document_converter import DocumentConverter, PdfFormatOption
+        from docling.datamodel.base_models import InputFormat
+        from docling.datamodel.pipeline_options import PdfPipelineOptions
+
         # Configure PDF pipeline options
         # Note: Docling v2+ handles OCR automatically when needed
         pipeline_options = PdfPipelineOptions(

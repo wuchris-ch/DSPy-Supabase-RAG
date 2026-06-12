@@ -1,0 +1,21 @@
+# Slim deps for the Hugging Face Space (query-only, local backend).
+# Docling, RAGAS, datasets, cohere, groq are intentionally omitted —
+# they are only needed for ingestion/evaluation, not the live demo.
+
+dspy-ai>=3.0.4
+python-dotenv>=1.0.0
+
+# Embeddings (local MiniLM) + hybrid retrieval
+sentence-transformers>=2.2.0
+numpy>=1.24.0
+rank-bm25>=0.2.2
+
+# LLM reranker + generation use an OpenAI-compatible client (DeepSeek/OpenRouter)
+openai>=1.0.0
+
+# Supabase client is imported at module load even in local mode
+supabase>=2.0.0
+
+# UI
+streamlit>=1.32.0
+tqdm>=4.65.0

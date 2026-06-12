@@ -219,8 +219,10 @@ class HybridRetriever:
         bm25_weight: float = 0.4,
         vector_weight: float = 0.6,
         reranker: str = "llm",  # "llm", "cohere", "local", or "none"
-        rerank_model: str = "deepseek-chat",  # LLM, Cohere, or cross-encoder model
+        rerank_model: Optional[str] = None,  # LLM, Cohere, or cross-encoder model
         over_retrieve_factor: int = 4,
+        llm_provider: str = "deepseek",  # "deepseek" or "openrouter"
+        llm_api_key: Optional[str] = None,  # Override API key for reranker
     ):
         """
         Initialize the hybrid retriever.
@@ -237,15 +239,17 @@ class HybridRetriever:
             bm25_weight: Weight for BM25 scores in fusion (0-1)
             vector_weight: Weight for vector scores in fusion (0-1)
             reranker: Reranker type to use:
-                - "llm": Use LLM (DeepSeek) for reranking (cheap, no rate limits)
+                - "llm": Use LLM for reranking (cheap, no rate limits)
                 - "cohere": Cohere rerank API (rate limited on trial)
                 - "local": Local cross-encoder model (free, no limits)
                 - "none": No reranking, just RRF fusion
             rerank_model: Model for reranking:
-                - LLM: "deepseek-chat" (recommended) or any OpenAI-compatible model
+                - LLM: "deepseek-chat", "deepseek/deepseek-chat-v3-0324", etc.
                 - Cohere: "rerank-v3.5" or "rerank-english-v3.0"
                 - Local: "cross-encoder/ms-marco-MiniLM-L-6-v2" (fast)
             over_retrieve_factor: How many more candidates to retrieve before reranking
+            llm_provider: LLM provider for reranking ("deepseek" or "openrouter")
+            llm_api_key: Optional API key override for reranker
         """
         load_dotenv()
 
@@ -284,17 +288,32 @@ class HybridRetriever:
         self.use_reranker = reranker != "none"
 
         if reranker == "llm":
-            # Use DeepSeek (or other OpenAI-compatible) for reranking
-            deepseek_key = os.getenv("DEEPSEEK_API_KEY")
-            if deepseek_key:
-                self._llm_reranker_model = rerank_model if rerank_model else "deepseek-chat"
-                self._llm_reranker_api_key = deepseek_key
-                self._llm_reranker_base_url = "https://api.deepseek.com"
-                logger.info(f"LLM reranker enabled: {self._llm_reranker_model}")
-            else:
-                logger.warning("DEEPSEEK_API_KEY not found. Falling back to no reranking.")
-                self.use_reranker = False
-                self.reranker_type = "none"
+            # Use LLM for reranking (DeepSeek direct or via OpenRouter)
+            if llm_provider == "openrouter":
+                api_key = llm_api_key or os.getenv("OPENROUTER_API_KEY")
+                if api_key:
+                    self._llm_reranker_model = rerank_model or "deepseek/deepseek-chat-v3-0324"
+                    self._llm_reranker_api_key = api_key
+                    self._llm_reranker_base_url = "https://openrouter.ai/api/v1"
+                    # No provider pin: let OpenRouter route to whoever serves the model
+                    self._llm_reranker_provider = None
+                    logger.info(f"LLM reranker enabled: {self._llm_reranker_model} via OpenRouter")
+                else:
+                    logger.warning("OPENROUTER_API_KEY not found. Falling back to no reranking.")
+                    self.use_reranker = False
+                    self.reranker_type = "none"
+            else:  # deepseek (default)
+                api_key = llm_api_key or os.getenv("DEEPSEEK_API_KEY")
+                if api_key:
+                    self._llm_reranker_model = rerank_model or "deepseek-chat"
+                    self._llm_reranker_api_key = api_key
+                    self._llm_reranker_base_url = "https://api.deepseek.com"
+                    self._llm_reranker_provider = None
+                    logger.info(f"LLM reranker enabled: {self._llm_reranker_model}")
+                else:
+                    logger.warning("DEEPSEEK_API_KEY not found. Falling back to no reranking.")
+                    self.use_reranker = False
+                    self.reranker_type = "none"
 
         elif reranker == "cohere":
             cohere_api_key = os.getenv("COHERE_API_KEY")
@@ -491,12 +510,21 @@ Documents:
 
 Ranking (comma-separated document numbers, most relevant first):"""
 
-            response = client.chat.completions.create(
-                model=self._llm_reranker_model,
-                messages=[{"role": "user", "content": prompt}],
-                max_tokens=100,
-                temperature=0,
-            )
+            # Build request kwargs
+            request_kwargs = {
+                "model": self._llm_reranker_model,
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": 100,
+                "temperature": 0,
+            }
+
+            # Add provider routing for OpenRouter
+            if hasattr(self, '_llm_reranker_provider') and self._llm_reranker_provider:
+                request_kwargs["extra_body"] = {
+                    "provider": {"only": [self._llm_reranker_provider]}
+                }
+
+            response = client.chat.completions.create(**request_kwargs)
 
             # Parse the ranking
             ranking_str = response.choices[0].message.content.strip()
